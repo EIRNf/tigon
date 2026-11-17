@@ -6,11 +6,38 @@
 
 #include <atomic>
 #include <ostream>
+#include <pthread.h>
 
 namespace star
 {
 class SpinLock {
     public:
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+	SpinLock()
+	{
+		pthread_mutex_init(&mutex_, nullptr);
+	}
+	~SpinLock()
+	{
+		pthread_mutex_destroy(&mutex_);
+	}
+
+	SpinLock(const SpinLock &) = delete;
+	SpinLock &operator=(const SpinLock &) = delete;
+
+	void lock()
+	{
+		pthread_mutex_lock(&mutex_);
+	}
+
+	void unlock()
+	{
+		pthread_mutex_unlock(&mutex_);
+	}
+
+    private:
+	pthread_mutex_t mutex_;
+#else
 	// constructors
 	SpinLock() = default;
 
@@ -34,5 +61,6 @@ class SpinLock {
 
     private:
 	std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
+#endif
 };
 } // namespace star

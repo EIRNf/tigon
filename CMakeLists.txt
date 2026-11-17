@@ -1,8 +1,12 @@
 cmake_minimum_required(VERSION 3.2)
 project(tigon)
 
-set(CMAKE_C_COMPILER /usr/bin/clang-15)
-set(CMAKE_CXX_COMPILER /usr/bin/clang++-15)
+if(NOT DEFINED CMAKE_C_COMPILER AND EXISTS "/usr/bin/clang-15")
+    set(CMAKE_C_COMPILER /usr/bin/clang-15)
+endif()
+if(NOT DEFINED CMAKE_CXX_COMPILER AND EXISTS "/usr/bin/clang++-15")
+    set(CMAKE_CXX_COMPILER /usr/bin/clang++-15)
+endif()
 
 set(CMAKE_C_STANDARD 14)
 set(CMAKE_CXX_STANDARD 14)
@@ -13,7 +17,19 @@ set(CMAKE_CXX_FLAGS "-pthread -Wall -fno-omit-frame-pointer -pedantic -O3 -march
                     -Wno-variadic-macros -Wno-unused-lambda-capture -Wno-c99-extensions \
                     -Wno-zero-length-array -Wno-deprecated-declarations"
 )
-set(CMAKE_EXE_LINKER_FLAGS "-O3 -march=native -no-pie -fuse-ld=lld-15")
+if(NOT DEFINED CMAKE_EXE_LINKER_FLAGS)
+    if(EXISTS "/usr/bin/lld-15")
+        set(CMAKE_EXE_LINKER_FLAGS "-O3 -march=native -no-pie -fuse-ld=lld-15")
+    else()
+        set(CMAKE_EXE_LINKER_FLAGS "-O3 -march=native -no-pie")
+    endif()
+endif()
+
+option(TIGON_USE_PTHREAD_MUTEX "Redirect spinlocks to pthread_mutex_t for LD_PRELOAD interposition" ON)
+if(TIGON_USE_PTHREAD_MUTEX)
+    add_compile_definitions(TIGON_USE_PTHREAD_MUTEX)
+    add_compile_options(-include ${CMAKE_SOURCE_DIR}/common/tigon_latch.h)
+endif()
 
 # include path
 include_directories(

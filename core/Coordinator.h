@@ -123,6 +123,9 @@ class Coordinator {
 
 	void measure_round_trip()
 	{
+		if (context.use_cxl_transport)
+			return;
+
 		auto init_message = [](Message *message, std::size_t coordinator_id, std::size_t dest_node_id) {
 			message->set_source_node_id(coordinator_id);
 			message->set_dest_node_id(dest_node_id);

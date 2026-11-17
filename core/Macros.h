@@ -71,7 +71,7 @@ DEFINE_int32(sender_group_nop_count, 40000, "# nop insts to executes during TCP 
 DEFINE_int32(granule_count, 1, "# granules in a partition");
 DEFINE_bool(hstore_active_active, false, "H-Store style active-active replication");
 
-DEFINE_bool(use_cxl_transport, false, "use CXL transport instead of network transport");
+DEFINE_bool(use_cxl_transport, true, "use CXL transport instead of network transport");
 DEFINE_bool(use_output_thread, false, "do you want an output thread?");
 DEFINE_uint64(cxl_trans_entry_struct_size, 8192, "size of enrty in a MPSC ringbuffer");
 DEFINE_uint64(cxl_trans_entry_num, 4096, "number of entries per MPSC ringbuffer");

@@ -52,9 +52,11 @@ class CXLMemory {
 
         void init_cxlalloc_for_given_thread(uint64_t threads_num_per_host, uint64_t thread_id, uint64_t hosts_num, uint64_t host_id)
         {
-                cxlalloc_init_backend("ivshmem");
+                const char *env_backend = getenv("CXLALLOC_BACKEND");
+                const char *backend = (env_backend != nullptr && env_backend[0] != '\0') ? env_backend : "mmap";
+                cxlalloc_init_backend(backend);
                 cxlalloc_init("SS", default_cxl_mem_size, thread_id + threads_num_per_host * host_id, threads_num_per_host * hosts_num, host_id, hosts_num);
-                LOG(INFO) << "cxlalloc initialized for thread " << thread_id 
+                LOG(INFO) << "cxlalloc initialized with backend " << backend << " for thread " << thread_id
                         << " (global ID = " << thread_id + threads_num_per_host * host_id 
                         << ") on host " << host_id;
         }
