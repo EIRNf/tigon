@@ -36,12 +36,23 @@ class SpinLock {
 	SpinLock(const SpinLock &) = delete;
 	SpinLock &operator=(const SpinLock &) = delete;
 
+	// Contention counted as for the pthread latches (tigon_latch.h): try
+	// first, and a held lock counts as contended before the usual wait.
 	void lock()
 	{
+		tigon_sites::SiteCounters &c = tigon_sites::counters();
+		tigon_sites::bump(c.latch_acquisitions);
 		if (tigon_sites::latch()) {
-			pthread_mutex_lock(&mutex_);
+			if (pthread_mutex_trylock(&mutex_) != 0) {
+				tigon_sites::bump(c.latch_contended);
+				pthread_mutex_lock(&mutex_);
+			}
 			return;
 		}
+		if (!lock_.test_and_set(std::memory_order_acquire)) {
+			return;
+		}
+		tigon_sites::bump(c.latch_contended);
 		while (lock_.test_and_set(std::memory_order_acquire))
 			;
 	}

@@ -20,6 +20,13 @@
 //
 // Both modes have the same layout, so turning the site on or off changes
 // nothing else about the run.
+//
+// Contention is counted the same way in both modes (tigon_sites::counters):
+// an acquisition tries the latch first, and one that finds it held counts
+// as contended and then waits as before. The try is the same instruction the
+// wait starts with (an exchange for the spinlock; for a mutex, glibc's
+// compare-and-swap, or the shim's check of its owner), so the cost is one
+// extra attempt, and only for a latch that is held.
 
 #include "tigon_lock_sites.h"
 
@@ -48,18 +55,29 @@ inline int tigon_latch_destroy(pthread_mutex_t *latch)
 
 inline int tigon_latch_lock(pthread_mutex_t *latch)
 {
+	tigon_sites::SiteCounters &c = tigon_sites::counters();
+	tigon_sites::bump(c.latch_acquisitions);
 	if (tigon_sites::latch()) {
+		if (pthread_mutex_trylock(latch) == 0) {
+			return 0;
+		}
+		tigon_sites::bump(c.latch_contended);
 		return pthread_mutex_lock(latch);
 	}
+	if (pthread_spin_trylock(tigon_latch_as_spin(latch)) == 0) {
+		return 0;
+	}
+	tigon_sites::bump(c.latch_contended);
 	return pthread_spin_lock(tigon_latch_as_spin(latch));
 }
 
 inline int tigon_latch_trylock(pthread_mutex_t *latch)
 {
-	if (tigon_sites::latch()) {
-		return pthread_mutex_trylock(latch);
+	int rc = tigon_sites::latch() ? pthread_mutex_trylock(latch) : pthread_spin_trylock(tigon_latch_as_spin(latch));
+	if (rc == 0) {
+		tigon_sites::bump(tigon_sites::counters().latch_acquisitions);
 	}
-	return pthread_spin_trylock(tigon_latch_as_spin(latch));
+	return rc;
 }
 
 inline int tigon_latch_unlock(pthread_mutex_t *latch)

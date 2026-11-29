@@ -267,6 +267,7 @@ class BPlusTree {
 				// acquire read lock fail
 				needRestart = true;
 #if defined(TIGON_USE_PTHREAD_MUTEX)
+				tigon_sites::bump(tigon_sites::counters().btree_lock_waits);
 				if (waitForWriter(version)) {
 					return version;
 				}
@@ -290,6 +291,7 @@ class BPlusTree {
 				// acquire read lock fail
 				needRestart = true;
 #if defined(TIGON_USE_PTHREAD_MUTEX)
+				tigon_sites::bump(tigon_sites::counters().btree_lock_waits);
 				if (waitForWriter(version)) {
 					return;
 				}
@@ -339,8 +341,14 @@ class BPlusTree {
 			//     //OLTP_LOG_INFO(RWSpinLatchThreadId, " upgradeToWriteLockOrRestart on ", (uint64_t)this,  ", Readers:
 			//     ",getReaderCount(word.load()));
 			// } else {
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+			tigon_sites::SiteCounters &counters = tigon_sites::counters();
+#endif
 			if ((word & kReaderMask) != 0) {
 				needRestart = true;
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+				tigon_sites::bump(counters.btree_upgrade_failures);
+#endif
 				return;
 			}
 #if defined(TIGON_USE_PTHREAD_MUTEX)
@@ -349,6 +357,7 @@ class BPlusTree {
 					pthread_mutex_lock(&mutex_);
 				} else if (pthread_mutex_trylock(&mutex_) != 0) {
 					needRestart = true;
+					tigon_sites::bump(counters.btree_upgrade_failures);
 					return;
 				}
 				// No other writer can move the version now; a scan's reader
@@ -356,18 +365,26 @@ class BPlusTree {
 				if (word.compare_exchange_strong(version, version + kLockMask)) {
 					version = version + kLockMask;
 					NodeMutexesHeld++;
+					tigon_sites::bump(counters.btree_write_locks);
 				} else {
 					pthread_mutex_unlock(&mutex_);
 					needRestart = true;
+					tigon_sites::bump(counters.btree_upgrade_failures);
 				}
 				return;
 			}
 #endif
 			if (word.compare_exchange_strong(version, version + kLockMask)) {
 				version = version + kLockMask;
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+				tigon_sites::bump(counters.btree_write_locks);
+#endif
 			} else {
 				//_mm_pause();
 				needRestart = true;
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+				tigon_sites::bump(counters.btree_upgrade_failures);
+#endif
 			}
 			//}
 		}
@@ -566,11 +583,25 @@ class BPlusTree {
 		static constexpr uint64_t kWriterIdMask = 0xffffffff;
 
 #if defined(TIGON_USE_PTHREAD_MUTEX)
+	    public:
+		// Where the node's mutex is, for the Deallocator, which leaves it
+		// intact.
+		pthread_mutex_t *mutexAddress()
+		{
+			return &mutex_;
+		}
+
 	    private:
 		// The writer holding this node: wait for it in the node's mutex,
 		// when this thread holds no node mutex (otherwise it only restarts).
-		// Returns whether it waited. A deallocated node is all ones
-		// (Deallocator), its mutex included: never wait on one.
+		// Returns whether it waited.
+		//
+		// A node can be deallocated (Deallocator: filled with 0xff) after this
+		// thread read its version and before it takes the mutex. The
+		// Deallocator leaves the mutex's bytes as they are, so the mutex is
+		// still a valid, unlocked mutex then: the thread takes and releases it
+		// and restarts. A version read after the fill is all ones (lock bit
+		// set) and is not waited on at all.
 		bool waitForWriter(uint64_t version)
 		{
 			if (!tigon_sites::btree() || NodeMutexesHeld != 0 || version == ~0ull) {
@@ -654,6 +685,23 @@ class BPlusTree {
 			 * `n` maybe `NodeType *` or `char *`. If it's `NodeType *`, NO need to
 			 * call its dtor manually beause there are no valid keys in that page.
 			 */
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+			// mutex_benchmark: with the btree site on, leave the node's mutex
+			// intact. A thread that saw this node write-locked just before it
+			// was retired may still be about to wait in that mutex
+			// (NodeLock::waitForWriter), and must find a valid, unlocked mutex
+			// there, not 0xff bytes. The node is never freed, so the mutex
+			// stays valid for good. (Every node starts with its NodeLock.)
+			if (tigon_sites::btree()) {
+				char *base = static_cast<char *>(n);
+				char *mutex = reinterpret_cast<char *>(static_cast<NodeBase *>(n)->mutexAddress());
+				size_t before = static_cast<size_t>(mutex - base);
+				size_t after = before + sizeof(pthread_mutex_t);
+				memset(base, 0xff, before);
+				memset(base + after, 0xff, LeafPageSize - after);
+				return;
+			}
+#endif
 			memset(n, 0xff, LeafPageSize);
 			// delete[] reinterpret_cast<char *>(n);  // free memory
 		}
@@ -1590,6 +1638,7 @@ class BPlusTree {
 	void yield(int count, bool wait = false)
 	{
 #if defined(TIGON_USE_PTHREAD_MUTEX)
+		tigon_sites::bump(tigon_sites::counters().btree_restarts);
 		// mutex_benchmark: with the btree site on, a restart that had to wait
 		// for a writer already waited in the node's lock (NodeLock); backing
 		// off here as well would mix Tigon's yields and sleeps into the lock

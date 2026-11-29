@@ -20,10 +20,17 @@
 // preloaded (mutex_shim_register): the shim then claims it at once, outside
 // the measured window when Tigon creates it while loading, and counts its
 // use per site. Without the shim, registering does nothing.
+//
+// Contention counters (SiteCounters below) are kept at both sites whether
+// they are on or off, so Tigon's own synchronization and an injected lock
+// are measured the same way. The coordinator adds them up over the same
+// seconds as the commits and prints one "site_stats:" line at the end.
 
 #include <dlfcn.h>
 #include <pthread.h>
 
+#include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -100,6 +107,106 @@ inline int mutex_init(pthread_mutex_t *m, const char *site)
 		fn(m, site);
 	}
 	return rc;
+}
+
+// ─── Contention counters ─────────────────────────────────────────────────────
+// One block per thread, written only by that thread with plain loads and
+// stores (no read-modify-write on the hot path), read by the coordinator. A
+// block is never freed, so a thread that has exited still counts.
+struct alignas(64) SiteCounters {
+	// latch site: every acquisition, and those that found the latch held
+	// (a trylock failed first; the thread then waited)
+	std::atomic<uint64_t> latch_acquisitions{ 0 };
+	std::atomic<uint64_t> latch_contended{ 0 };
+	// btree site: nodes write-locked; reads that found a node write-locked
+	// (the thread then waited for the writer, in the node's mutex with the
+	// site on, by restarting with back-off with it off); upgrades that failed
+	// (the version moved, a scan held the node, or the node's mutex was
+	// busy); operations restarted
+	std::atomic<uint64_t> btree_write_locks{ 0 };
+	std::atomic<uint64_t> btree_lock_waits{ 0 };
+	std::atomic<uint64_t> btree_upgrade_failures{ 0 };
+	std::atomic<uint64_t> btree_restarts{ 0 };
+	SiteCounters *next = nullptr;
+};
+
+inline std::atomic<SiteCounters *> &counter_list()
+{
+	static std::atomic<SiteCounters *> head{ nullptr };
+	return head;
+}
+
+inline SiteCounters &counters()
+{
+	static thread_local SiteCounters *mine = nullptr;
+	if (mine == nullptr) {
+		SiteCounters *block = new SiteCounters();
+		SiteCounters *head = counter_list().load(std::memory_order_relaxed);
+		do {
+			block->next = head;
+		} while (!counter_list().compare_exchange_weak(head, block, std::memory_order_release, std::memory_order_relaxed));
+		mine = block;
+	}
+	return *mine;
+}
+
+// One more, from the owning thread: a load and a store, no atomic RMW.
+inline void bump(std::atomic<uint64_t> &counter)
+{
+	counter.store(counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
+
+struct SiteTotals {
+	uint64_t latch_acquisitions = 0, latch_contended = 0;
+	uint64_t btree_write_locks = 0, btree_lock_waits = 0, btree_upgrade_failures = 0, btree_restarts = 0;
+
+	SiteTotals &operator+=(const SiteTotals &o)
+	{
+		latch_acquisitions += o.latch_acquisitions;
+		latch_contended += o.latch_contended;
+		btree_write_locks += o.btree_write_locks;
+		btree_lock_waits += o.btree_lock_waits;
+		btree_upgrade_failures += o.btree_upgrade_failures;
+		btree_restarts += o.btree_restarts;
+		return *this;
+	}
+	SiteTotals operator-(const SiteTotals &o) const
+	{
+		SiteTotals d;
+		d.latch_acquisitions = latch_acquisitions - o.latch_acquisitions;
+		d.latch_contended = latch_contended - o.latch_contended;
+		d.btree_write_locks = btree_write_locks - o.btree_write_locks;
+		d.btree_lock_waits = btree_lock_waits - o.btree_lock_waits;
+		d.btree_upgrade_failures = btree_upgrade_failures - o.btree_upgrade_failures;
+		d.btree_restarts = btree_restarts - o.btree_restarts;
+		return d;
+	}
+};
+
+// Every thread's counters so far.
+inline SiteTotals snapshot()
+{
+	SiteTotals t;
+	for (SiteCounters *c = counter_list().load(std::memory_order_acquire); c != nullptr; c = c->next) {
+		t.latch_acquisitions += c->latch_acquisitions.load(std::memory_order_relaxed);
+		t.latch_contended += c->latch_contended.load(std::memory_order_relaxed);
+		t.btree_write_locks += c->btree_write_locks.load(std::memory_order_relaxed);
+		t.btree_lock_waits += c->btree_lock_waits.load(std::memory_order_relaxed);
+		t.btree_upgrade_failures += c->btree_upgrade_failures.load(std::memory_order_relaxed);
+		t.btree_restarts += c->btree_restarts.load(std::memory_order_relaxed);
+	}
+	return t;
+}
+
+// The line mutex_benchmark's runner reads (scripts/runner.py).
+inline void print_totals(const SiteTotals &t, double seconds)
+{
+	std::fprintf(stderr,
+		     "site_stats: sites=%s%s%s measured_s=%.3f latch.acquisitions=%llu latch.contended=%llu "
+		     "btree.write_locks=%llu btree.lock_waits=%llu btree.upgrade_failures=%llu btree.restarts=%llu\n",
+		     sites() == 0 ? "none" : "", latch() ? "latch" : "", btree() ? (latch() ? ",btree" : "btree") : "", seconds,
+		     (unsigned long long)t.latch_acquisitions, (unsigned long long)t.latch_contended, (unsigned long long)t.btree_write_locks,
+		     (unsigned long long)t.btree_lock_waits, (unsigned long long)t.btree_upgrade_failures, (unsigned long long)t.btree_restarts);
 }
 
 } // namespace tigon_sites

@@ -235,6 +235,11 @@ class Coordinator {
                          total_local_access = 0, total_local_cxl_access = 0, total_remote_access = 0, total_remote_access_with_req = 0,
                          total_data_move_in = 0, total_data_move_out = 0;
 		int count = 0;
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+		// mutex_benchmark: the lock sites' contention counters, added up over
+		// the same seconds as the commits (common/tigon_lock_sites.h).
+		tigon_sites::SiteTotals site_previous = tigon_sites::snapshot(), site_measured;
+#endif
 
 		do {
 			std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -324,6 +329,15 @@ class Coordinator {
                                   << ", data_move_in: " << n_data_move_in
                                   << ", data_move_out: " << n_data_move_out;
 			count++;
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+			{
+				tigon_sites::SiteTotals site_now = tigon_sites::snapshot();
+				if (count > warmup && count <= timeToRun - cooldown) {
+					site_measured += site_now - site_previous;
+				}
+				site_previous = site_now;
+			}
+#endif
 			if (count > warmup && count <= timeToRun - cooldown) {
 				warmed_up = true;
 				total_commit += n_commit;
@@ -358,6 +372,9 @@ class Coordinator {
                           << ", remote_access_with_req: " << total_remote_access_with_req << " (" << 100.0 * total_remote_access_with_req / total_remote_access << "%)"
                           << ", data_move_in: " << total_data_move_in
                           << ", data_move_out: " << total_data_move_out;
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+		tigon_sites::print_totals(site_measured, static_cast<double>(count));
+#endif
 
 		workerStopFlag.store(true);
 
