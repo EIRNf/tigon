@@ -211,7 +211,14 @@ class BPlusTree {
 			//     return 0;
 			// } else {
 			uint64_t version;
-			version = word.load(std::memory_order_relaxed);
+			// mutex_benchmark: acquire, not relaxed. The node reads that the
+			// caller validates against this version must come after it; with
+			// relaxed, the compiler (and an arm64 CPU) may do them first, and
+			// a writer's insert can then use a stale count. In an arm64
+			// stress test of concurrent inserts, 5 of 277 runs inserted into a
+			// full leaf or lost a key; 0 of 276 with acquire. On x86 it is the
+			// same mov.
+			version = word.load(std::memory_order_acquire);
 			if (isLocked(version)) {
 				// acquire read lock fail
 				needRestart = true;
@@ -229,7 +236,7 @@ class BPlusTree {
 			//     assert(getReaderCount(word.load()) < 20);
 			// } else {
 			uint64_t version;
-			version = word.load(std::memory_order_relaxed);
+			version = word.load(std::memory_order_acquire); // see readLockOrRestart
 			if (isLocked(version)) {
 				// acquire read lock fail
 				needRestart = true;
