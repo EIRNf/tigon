@@ -11,4 +11,8 @@ uint32_t AllocateRWSpinLatchThreadId()
 
 thread_local uint32_t RWSpinLatchThreadId = AllocateRWSpinLatchThreadId();
 
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+thread_local uint32_t NodeMutexesHeld = 0;
+#endif
+
 }

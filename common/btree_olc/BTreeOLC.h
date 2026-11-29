@@ -20,10 +20,21 @@
 
 #include "glog/logging.h"
 
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+#include <pthread.h>
+
+#include "common/tigon_lock_sites.h"
+#endif
+
 namespace btreeolc
 {
 
 extern thread_local uint32_t RWSpinLatchThreadId;
+
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+// Node mutexes this thread holds (the btree lock site, see NodeLock).
+extern thread_local uint32_t NodeMutexesHeld;
+#endif
 
 constexpr float kMergeThreshold = 0.4;
 constexpr uint64_t kPageSize = 4096;
@@ -178,6 +189,25 @@ class BPlusTree {
 	 * @brief NodeLock could either be a optimistc lock or a read-read spin lock.
 	 * Its functionality is determined by the @RWLock parameter at construction.
 	 */
+	//
+	// mutex_benchmark: the btree lock site (common/tigon_lock_sites.h). With
+	// the site on, a pthread mutex per node, which the preload shim replaces
+	// with the lock under test, carries the exclusion between writers and
+	// every wait for a write-locked node; the version word stays exactly as
+	// before, because optimistic readers and scans validate against it:
+	//  - a writer takes the node's mutex, then sets the lock bit with the
+	//    same compare-and-swap as before (so a version that moved since the
+	//    writer read the node still sends it back to restart), and clears
+	//    the bit before it releases the mutex;
+	//  - a thread that finds the lock bit set waits for the writer in the
+	//    mutex (takes and releases it) and then restarts, where it used to
+	//    restart at once and keep spinning through restarts;
+	//  - uncontended reads never touch the mutex: they stay optimistic.
+	// A thread that already holds a node mutex only tries the next one and
+	// restarts if it is taken, which is what OLC does, so no wait cycle can
+	// form whatever order the tree takes nodes in (it takes them
+	// parent-first, but leaf to previous leaf and sibling orders too).
+	// With the site off the mutex is unused and the tree is the original.
 	struct NodeLock : public LatchBase {
 		// bool isRWLock = false;
 	    public:
@@ -189,7 +219,21 @@ class BPlusTree {
 			// } else {
 			word = kLockMask * 2; // Optimistic Lock Initialzation
 			//}
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+			if (tigon_sites::btree()) {
+				tigon_sites::mutex_init(&mutex_, "btree");
+			}
+#endif
 		}
+
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+		~NodeLock()
+		{
+			if (tigon_sites::btree()) {
+				pthread_mutex_destroy(&mutex_);
+			}
+		}
+#endif
 
 		bool isLocked(uint64_t version)
 		{
@@ -222,6 +266,11 @@ class BPlusTree {
 			if (isLocked(version)) {
 				// acquire read lock fail
 				needRestart = true;
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+				if (waitForWriter(version)) {
+					return version;
+				}
+#endif
 				_mm_pause();
 			}
 			return version;
@@ -240,6 +289,11 @@ class BPlusTree {
 			if (isLocked(version)) {
 				// acquire read lock fail
 				needRestart = true;
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+				if (waitForWriter(version)) {
+					return;
+				}
+#endif
 				_mm_pause();
 				return;
 			}
@@ -289,6 +343,26 @@ class BPlusTree {
 				needRestart = true;
 				return;
 			}
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+			if (tigon_sites::btree()) {
+				if (NodeMutexesHeld == 0) {
+					pthread_mutex_lock(&mutex_);
+				} else if (pthread_mutex_trylock(&mutex_) != 0) {
+					needRestart = true;
+					return;
+				}
+				// No other writer can move the version now; a scan's reader
+				// count still can, so this stays a compare-and-swap.
+				if (word.compare_exchange_strong(version, version + kLockMask)) {
+					version = version + kLockMask;
+					NodeMutexesHeld++;
+				} else {
+					pthread_mutex_unlock(&mutex_);
+					needRestart = true;
+				}
+				return;
+			}
+#endif
 			if (word.compare_exchange_strong(version, version + kLockMask)) {
 				version = version + kLockMask;
 			} else {
@@ -307,6 +381,9 @@ class BPlusTree {
 			// } else {
 			version = word.fetch_add(kLockMask);
 			version += kLockMask;
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+			releaseMutex();
+#endif
 			//}
 		}
 
@@ -319,6 +396,9 @@ class BPlusTree {
 			//     assert(getReaderCount(word.load()) < 20);
 			// } else {
 			word.fetch_add(kLockMask);
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+			releaseMutex();
+#endif
 			//}
 		}
 
@@ -484,6 +564,34 @@ class BPlusTree {
 		static constexpr uint64_t kReaderCountMask = 0xffffffff;
 		static constexpr uint64_t kWriterIdOffset = 32;
 		static constexpr uint64_t kWriterIdMask = 0xffffffff;
+
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+	    private:
+		// The writer holding this node: wait for it in the node's mutex,
+		// when this thread holds no node mutex (otherwise it only restarts).
+		// Returns whether it waited. A deallocated node is all ones
+		// (Deallocator), its mutex included: never wait on one.
+		bool waitForWriter(uint64_t version)
+		{
+			if (!tigon_sites::btree() || NodeMutexesHeld != 0 || version == ~0ull) {
+				return false;
+			}
+			pthread_mutex_lock(&mutex_);
+			pthread_mutex_unlock(&mutex_);
+			return true;
+		}
+
+		// After the lock bit is cleared.
+		void releaseMutex()
+		{
+			if (tigon_sites::btree()) {
+				NodeMutexesHeld--;
+				pthread_mutex_unlock(&mutex_);
+			}
+		}
+
+		pthread_mutex_t mutex_;
+#endif
 	};
 
 	/**
@@ -1481,6 +1589,16 @@ class BPlusTree {
 
 	void yield(int count, bool wait = false)
 	{
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+		// mutex_benchmark: with the btree site on, a restart that had to wait
+		// for a writer already waited in the node's lock (NodeLock); backing
+		// off here as well would mix Tigon's yields and sleeps into the lock
+		// under test.
+		if (tigon_sites::btree()) {
+			_mm_pause();
+			return;
+		}
+#endif
 		if (count > 10 && wait) { // too many collisions/contention, switch to randomized waits (TODO: exponential back-off)
 #ifndef WINDOWS
 			auto us = intRand(0, 20);

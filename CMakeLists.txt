@@ -25,7 +25,7 @@ if(NOT DEFINED CMAKE_EXE_LINKER_FLAGS)
     endif()
 endif()
 
-option(TIGON_USE_PTHREAD_MUTEX "Redirect spinlocks to pthread_mutex_t for LD_PRELOAD interposition" ON)
+option(TIGON_USE_PTHREAD_MUTEX "Lock-injection sites for mutex_benchmark's LD_PRELOAD shim (TIGON_LOCK_SITES chooses them at run time)" ON)
 if(TIGON_USE_PTHREAD_MUTEX)
     add_compile_definitions(TIGON_USE_PTHREAD_MUTEX)
     add_compile_options(-include ${CMAKE_SOURCE_DIR}/common/tigon_latch.h)
@@ -45,11 +45,11 @@ add_library(misc_cpp STATIC ${MISC_CPP_FILES})
 
 # TPCC benchmark
 add_executable(bench_tpcc bench_tpcc.cpp)
-target_link_libraries(bench_tpcc misc_cpp ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc/libcxlalloc_static.a ${jemalloc_lib} glog gflags)
+target_link_libraries(bench_tpcc misc_cpp ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc/libcxlalloc_static.a ${jemalloc_lib} glog gflags ${CMAKE_DL_LIBS})
 
 # YCSB benchmark
 add_executable(bench_ycsb bench_ycsb.cpp)
-target_link_libraries(bench_ycsb misc_cpp ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc/libcxlalloc_static.a ${jemalloc_lib} glog gflags)
+target_link_libraries(bench_ycsb misc_cpp ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc/libcxlalloc_static.a ${jemalloc_lib} glog gflags ${CMAKE_DL_LIBS})
 
 # # SmallBank benchmark
 # add_executable(bench_smallbank bench_smallbank.cpp)

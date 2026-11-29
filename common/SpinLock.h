@@ -8,18 +8,29 @@
 #include <ostream>
 #include <pthread.h>
 
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+#include "common/tigon_lock_sites.h"
+#endif
+
 namespace star
 {
 class SpinLock {
     public:
 #if defined(TIGON_USE_PTHREAD_MUTEX)
+	// mutex_benchmark: part of the latch site (common/tigon_lock_sites.h).
+	// On, a pthread mutex registered with the preload shim; off, the
+	// original spinlock. The layout is the same either way.
 	SpinLock()
 	{
-		pthread_mutex_init(&mutex_, nullptr);
+		if (tigon_sites::latch()) {
+			tigon_sites::mutex_init(&mutex_, "latch");
+		}
 	}
 	~SpinLock()
 	{
-		pthread_mutex_destroy(&mutex_);
+		if (tigon_sites::latch()) {
+			pthread_mutex_destroy(&mutex_);
+		}
 	}
 
 	SpinLock(const SpinLock &) = delete;
@@ -27,16 +38,28 @@ class SpinLock {
 
 	void lock()
 	{
-		pthread_mutex_lock(&mutex_);
+		if (tigon_sites::latch()) {
+			pthread_mutex_lock(&mutex_);
+			return;
+		}
+		while (lock_.test_and_set(std::memory_order_acquire))
+			;
 	}
 
 	void unlock()
 	{
-		pthread_mutex_unlock(&mutex_);
+		if (tigon_sites::latch()) {
+			pthread_mutex_unlock(&mutex_);
+			return;
+		}
+		lock_.clear(std::memory_order_release);
 	}
+
+	friend std::ostream &operator<<(std::ostream &, const SpinLock &);
 
     private:
 	pthread_mutex_t mutex_;
+	std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
 #else
 	// constructors
 	SpinLock() = default;
