@@ -5,8 +5,10 @@
 #pragma once
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <glog/logging.h>
+#include <new>
 #include <tuple>
 
 namespace star
@@ -20,6 +22,17 @@ struct TwoPLMetadata {
                 // this spinlock will only be shared within a single process
                 pthread_spin_init(&latch, PTHREAD_PROCESS_PRIVATE);
         }
+
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+        // mutex_benchmark: a latch whose injected lock the preload shim builds
+        // in `storage`, right after this metadata (TwoPLMetadataInit).
+        TwoPLMetadata(void *storage, size_t bytes)
+                : tid(0)
+                , is_valid(false)
+        {
+                tigon_latch_init_at(&latch, PTHREAD_PROCESS_PRIVATE, storage, bytes);
+        }
+#endif
 
         void lock()
 	{
@@ -40,6 +53,24 @@ struct TwoPLMetadata {
 
 uint64_t TwoPLMetadataInit(bool is_tuple_valid = true)
 {
+#if defined(TIGON_USE_PTHREAD_MUTEX)
+	// mutex_benchmark: when the preload shim co-locates its locks
+	// (MUTEX_SHIM_SITE_PATH=colocated), the latch's lock lives in the same
+	// allocation, right after the metadata: its first bytes share the cache
+	// line of the latch and the 2PL word, the rest (the lock's own memory)
+	// follows. Cache-line aligned. The metadata is never freed, as before.
+	// With any other path, or without the shim, latch_storage() is 0 and
+	// nothing changes.
+	if (size_t bytes = tigon_sites::latch_storage()) {
+		const size_t offset = (sizeof(TwoPLMetadata) + 7) & ~(size_t)7;
+		const size_t total = (offset + bytes + 63) & ~(size_t)63;
+		void *mem = aligned_alloc(64, total);
+		CHECK(mem != nullptr);
+		auto lmeta = new (mem) TwoPLMetadata(static_cast<char *>(mem) + offset, bytes);
+		lmeta->is_valid = is_tuple_valid;
+		return reinterpret_cast<uint64_t>(lmeta);
+	}
+#endif
 	auto lmeta = new TwoPLMetadata();
         lmeta->is_valid = is_tuple_valid;
         return reinterpret_cast<uint64_t>(lmeta);

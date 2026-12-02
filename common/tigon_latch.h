@@ -45,6 +45,16 @@ inline int tigon_latch_init(pthread_mutex_t *latch, int pshared)
 	return pthread_spin_init(tigon_latch_as_spin(latch), pshared);
 }
 
+// tigon_latch_init for a latch with storage next to it for its lock
+// (`bytes` = tigon_sites::latch_storage(); see TwoPLMetadataInit).
+inline int tigon_latch_init_at(pthread_mutex_t *latch, int pshared, void *storage, size_t bytes)
+{
+	if (tigon_sites::latch()) {
+		return tigon_sites::mutex_init_at(latch, "latch", storage, bytes);
+	}
+	return pthread_spin_init(tigon_latch_as_spin(latch), pshared);
+}
+
 inline int tigon_latch_destroy(pthread_mutex_t *latch)
 {
 	if (tigon_sites::latch()) {

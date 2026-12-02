@@ -109,6 +109,47 @@ inline int mutex_init(pthread_mutex_t *m, const char *site)
 	return rc;
 }
 
+// ─── Co-located lock storage (the shim's site path "colocated") ─────────────
+// The shim can build the lock it injects in memory the target allocates next
+// to the mutex, instead of on its own heap: the lock then shares the cache
+// lines of the data it guards. TwoPLMetadataInit asks how many bytes a latch
+// needs and allocates them right after the record's metadata.
+
+typedef size_t (*storage_fn)(const char *);
+typedef int (*register_at_fn)(pthread_mutex_t *, const char *, void *, size_t);
+
+// Bytes of storage to put next to each latch-site mutex, 8-byte aligned, or
+// 0: no shim, the latch site off, or the shim builds its locks itself (any
+// path but colocated). Asked once; the answer is fixed for the run.
+inline size_t latch_storage()
+{
+	static const size_t bytes = []() -> size_t {
+		if (!latch()) {
+			return 0;
+		}
+		storage_fn fn = reinterpret_cast<storage_fn>(dlsym(RTLD_DEFAULT, "mutex_shim_site_storage"));
+		return fn != nullptr ? fn("latch") : 0;
+	}();
+	return bytes;
+}
+
+// mutex_init, giving the shim `bytes` of `storage` (latch_storage() of them)
+// to build the mutex's lock in. The storage must outlive the mutex.
+inline int mutex_init_at(pthread_mutex_t *m, const char *site, void *storage, size_t bytes)
+{
+	static const register_at_fn at = reinterpret_cast<register_at_fn>(dlsym(RTLD_DEFAULT, "mutex_shim_register_at"));
+	int rc = pthread_mutex_init(m, nullptr);
+	if (rc != 0) {
+		return rc;
+	}
+	if (at != nullptr) {
+		at(m, site, storage, bytes);
+	} else if (register_fn fn = shim_register()) {
+		fn(m, site);
+	}
+	return rc;
+}
+
 // ─── Contention counters ─────────────────────────────────────────────────────
 // One block per thread, written only by that thread with plain loads and
 // stores (no read-modify-write on the hot path), read by the coordinator. A
